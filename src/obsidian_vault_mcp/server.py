@@ -725,7 +725,8 @@ def register_bridge_tools() -> None:
         name="vault_ui_open_note",
         description=(
             "Show the user a note in their running Obsidian app, optionally at a heading. Uses the device used "
-            "last unless device names one from vault_ui_devices. Changes nothing in the vault. Use it when the "
+            "last unless device names one from vault_ui_devices. heading_found false means the note opened at its "
+            "top because it has no such heading. Changes nothing in the vault. Use it when the "
             "user asks to see or open a note, not to read one yourself."
         ),
         annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
@@ -740,10 +741,12 @@ def register_bridge_tools() -> None:
             resolved = resolve_vault_read_path(inp.path)
             # As the vault spells it: "./a.md" and "a//b.md" are no paths to Obsidian.
             vault_path = resolved.relative_to(config.VAULT_PATH.resolve()).as_posix()
-            used, _ = await bridge.request(
+            used, answer = await bridge.request(
                 "open_note", {"path": vault_path, "heading": inp.heading, "new_tab": inp.new_tab}, inp.device
             )
             result = {"path": vault_path, "opened": True, "device": used}
+            if inp.heading is not None and isinstance(answer.get("heading_found"), bool):
+                result["heading_found"] = answer["heading_found"]
         except FileNotFoundError:
             result = {"error": f"File not found: {inp.path}", "path": inp.path, "opened": False}
         except (ValueError, BridgeError) as e:

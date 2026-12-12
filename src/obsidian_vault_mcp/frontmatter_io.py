@@ -12,8 +12,10 @@ from __future__ import annotations
 import io
 import sys
 
+import yaml as pyyaml
 from ruamel.yaml import YAML
 from ruamel.yaml.error import YAMLError  # re-exported for callers
+from ruamel.yaml.scalarstring import SingleQuotedScalarString
 
 _BOM = "﻿"
 
@@ -48,6 +50,27 @@ def _make_yaml() -> YAML:
     yaml.width = sys.maxsize
     yaml.indent(mapping=2, sequence=4, offset=2)
     return yaml
+
+
+def keep_strings(value):
+    """Quote a string that a YAML 1.1 reader would take for something else.
+
+    ruamel writes YAML 1.2, where a plain yes, on or 1:30 is a string. The server's own
+    readers (python-frontmatter, on PyYAML) follow 1.1 and would give back True or 90.
+    """
+    if isinstance(value, str):
+        if "\n" in value:
+            return value
+        try:
+            same = pyyaml.safe_load(value) == value
+        except (pyyaml.YAMLError, ValueError):
+            same = False
+        return value if same else SingleQuotedScalarString(value)
+    if isinstance(value, list):
+        return [keep_strings(item) for item in value]
+    if isinstance(value, dict):
+        return {key: keep_strings(item) for key, item in value.items()}
+    return value
 
 
 def loads(content: str) -> tuple[dict, str]:

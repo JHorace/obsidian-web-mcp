@@ -6,8 +6,6 @@ import difflib
 import logging
 from pathlib import Path
 
-import frontmatter
-
 from .. import config, frontmatter_io
 from ..frontmatter_io import YAMLError
 
@@ -614,12 +612,16 @@ def vault_batch_frontmatter_update(updates: list[dict]) -> str:
         try:
             check_if_match(file_path, if_match)
             content, _ = read_file(file_path)
-            post = frontmatter.loads(content)
+            # Round-trip, as in vault_write's merge: key order, quotes and comments of the
+            # fields not named here stay as they are, and the body is not touched at all.
+            metadata, body = frontmatter_io.loads(content)
+            if not isinstance(metadata, dict):
+                raise ValueError("Frontmatter is not a set of fields, so none can be updated")
 
             for key, value in fields.items():
-                post.metadata[key] = value
+                metadata[key] = frontmatter_io.keep_strings(value)
 
-            new_content = frontmatter.dumps(post)
+            new_content = frontmatter_io.dumps(metadata, body)
             write_file_atomic(file_path, new_content, create_dirs=False, if_match=if_match)
 
             results.append({
@@ -631,6 +633,8 @@ def vault_batch_frontmatter_update(updates: list[dict]) -> str:
             results.append({"path": file_path, "updated": False, **conflict_fields(e)})
         except FileNotFoundError:
             results.append({"path": file_path, "updated": False, "error": "File not found"})
+        except YAMLError as e:
+            results.append({"path": file_path, "updated": False, "error": f"Malformed YAML frontmatter ({e})"})
         except ValueError as e:
             results.append({"path": file_path, "updated": False, "error": str(e)})
         except Exception as e:

@@ -51,6 +51,8 @@ MUTATION_OPERATIONS = {
 READ_OPERATIONS = {
     "vault_read",
     "vault_batch_read",
+    "vault_ui_devices",
+    "vault_ui_open_note",
     "vault_search",
     "vault_search_frontmatter",
     "vault_list",

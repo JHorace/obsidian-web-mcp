@@ -32,6 +32,7 @@ from .config import (
     VAULT_PATH,
 )
 from . import config
+from .bridge import MAX_MESSAGE_BYTES as BRIDGE_MAX_MESSAGE_BYTES
 from .frontmatter_index import FrontmatterIndex
 from .audit import (
     run_audited,
@@ -218,6 +219,7 @@ from .models import (
     VaultListInput,
     VaultMoveInput,
     VaultDeleteInput,
+    VaultUiOpenNoteInput,
     VaultCanvasReadInput,
     VaultCanvasAddNodeInput,
     VaultCanvasAddEdgeInput,
@@ -702,6 +704,58 @@ def vault_analytics_findings(
 _UPLOAD_CHUNK_LIMIT_MESSAGE = "Uploaded content exceeds the {cap} bytes this upload URL allows"
 
 
+def register_bridge_tools() -> None:
+    """Register the UI tools only when the bridge is configured (VAULT_MCP_BRIDGE_TOKEN)."""
+    from .bridge import BridgeError, bridge
+    from .vault import resolve_vault_read_path
+
+    @mcp.tool(
+        name="vault_ui_devices",
+        description=(
+            "List the devices whose Obsidian app is connected right now, so a note can be opened there "
+            "with vault_ui_open_note. Empty when none is."
+        ),
+        annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    )
+    def vault_ui_devices() -> str:
+        """List connected Obsidian apps."""
+        return run_audited("vault_ui_devices", lambda: json.dumps({"devices": bridge.devices()}, ensure_ascii=False))
+
+    @mcp.tool(
+        name="vault_ui_open_note",
+        description=(
+            "Show the user a note in their running Obsidian app, optionally at a heading. Uses the device used "
+            "last unless device names one from vault_ui_devices. Changes nothing in the vault. Use it when the "
+            "user asks to see or open a note, not to read one yourself."
+        ),
+        annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    )
+    async def vault_ui_open_note(
+        path: str, heading: str | None = None, new_tab: bool = False, device: str | None = None
+    ) -> str:
+        """Open a note in a connected Obsidian app."""
+        inp = VaultUiOpenNoteInput(path=path, heading=heading, new_tab=new_tab, device=device)
+        try:
+            # The read guard, so the bridge names no file the read tools would refuse.
+            resolved = resolve_vault_read_path(inp.path)
+            # As the vault spells it: "./a.md" and "a//b.md" are no paths to Obsidian.
+            vault_path = resolved.relative_to(config.VAULT_PATH.resolve()).as_posix()
+            used, _ = await bridge.request(
+                "open_note", {"path": vault_path, "heading": inp.heading, "new_tab": inp.new_tab}, inp.device
+            )
+            result = {"path": vault_path, "opened": True, "device": used}
+        except FileNotFoundError:
+            result = {"error": f"File not found: {inp.path}", "path": inp.path, "opened": False}
+        except (ValueError, BridgeError) as e:
+            result = {"error": str(e), "path": inp.path, "opened": False}
+        # run_audited takes a synchronous call, so the record is made once the answer is in.
+        return run_audited("vault_ui_open_note", lambda: json.dumps(result, ensure_ascii=False), path=inp.path)
+
+
+if config.bridge_enabled():
+    register_bridge_tools()
+
+
 async def direct_upload(request):
     """Accept the bytes for a signed upload URL.
 
@@ -1046,6 +1100,12 @@ def build_app(extensions=()):
     if config.signed_download_enabled():
         app.routes.insert(0, Route(f"{config.DOWNLOAD_ROUTE_PREFIX}/{{download_id}}", direct_download, methods=["GET"]))
 
+    # UI bridge, only when the operator set VAULT_MCP_BRIDGE_TOKEN. The middleware added below
+    # does not see WebSockets, so this route checks its own token before accepting (bridge.py).
+    if config.bridge_enabled():
+        from .bridge import bridge_route
+        app.routes.insert(0, bridge_route())
+
     # Cloudflare Access mode swaps the static-bearer middleware for CF JWT verification;
     # the static bearer is never checked in that mode.
     if cf_on:
@@ -1121,6 +1181,16 @@ def serve(extensions=()):
             sys.exit(1)
         from .semantic.extension import SemanticExtension
         extensions = (SemanticExtension(), *extensions)
+
+    # The UI bridge is opt-in: fail CLOSED without its extra rather than refuse every device.
+    if config.bridge_enabled():
+        from .bridge import require_dependencies as require_bridge_dependencies
+        try:
+            require_bridge_dependencies()
+        except RuntimeError as e:
+            logger.error(str(e))
+            sys.exit(1)
+        logger.info("UI bridge enabled at %s", config.BRIDGE_ROUTE)
 
     # Open the OAuth store before serving, so the legacy registry import and the file
     # modes happen at startup rather than on the first request. Not in Cloudflare Access
@@ -1217,6 +1287,10 @@ def serve(extensions=()):
         # caller spoof the advertised OAuth origin via X-Forwarded-Host.
         proxy_headers=True,
         forwarded_allow_ips=VAULT_MCP_FORWARDED_ALLOW_IPS,
+        # WebSockets only for the UI bridge. Its messages are small; uvicorn's pings drop a
+        # device that went away without closing.
+        ws="auto" if config.bridge_enabled() else "none",
+        ws_max_size=BRIDGE_MAX_MESSAGE_BYTES,
     )
 
 

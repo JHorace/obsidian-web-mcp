@@ -194,6 +194,24 @@ class VaultRequestDownloadUrlInput(BaseModel):
     )
 
 
+class VaultUiOpenNoteInput(BaseModel):
+    """Open a note in a connected Obsidian app."""
+
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+
+    path: str = Field(..., description="Relative path from vault root", min_length=1, max_length=500)
+    heading: str | None = Field(
+        default=None, description="Heading in the note to scroll to, without the #", min_length=1, max_length=500
+    )
+    new_tab: bool = Field(default=False, description="Open in a new tab instead of the current one")
+    device: str | None = Field(
+        default=None,
+        description="Name of the device to use; default is the one used last",
+        min_length=1,
+        max_length=64,
+    )
+
+
 class VaultEditOperationInput(BaseModel):
     """Replace one exact text fragment inside a vault file."""
 

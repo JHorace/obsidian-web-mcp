@@ -19,6 +19,12 @@ dev = [
     # The semantic-search wiring tests run the real index with a stand-in encoder, so
     # they need numpy but not the model (see tests/test_semantic_search.py).
     "numpy>=1.26",
+    # The UI bridge is tested over a real WebSocket.
+    "websockets>=13",
+]
+bridge = [
+    # The UI bridge (VAULT_MCP_BRIDGE_TOKEN): uvicorn speaks WebSocket only with a library.
+    "websockets>=13",
 ]
 semantic = [
     # vault_semantic_search (VAULT_SEMANTIC_SEARCH). sentence-transformers brings in

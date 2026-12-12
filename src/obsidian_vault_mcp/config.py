@@ -246,6 +246,18 @@ def signed_download_enabled() -> bool:
     return bool(VAULT_DOWNLOAD_URL_SECRET)
 
 
+# UI bridge (WS /bridge): an Obsidian plugin connects out to it so a tool can open a note in
+# the live app. Off unless the token is set. The token is the bridge's own: it is stored on
+# every device, so it must not open the vault (see bridge.py).
+VAULT_MCP_BRIDGE_TOKEN = os.environ.get("VAULT_MCP_BRIDGE_TOKEN", "").strip()
+BRIDGE_ROUTE = "/bridge"
+
+
+def bridge_enabled() -> bool:
+    """Whether the UI bridge exists at all."""
+    return bool(VAULT_MCP_BRIDGE_TOKEN)
+
+
 MAX_BATCH_SIZE = 20           # Max files per batch operation
 MAX_SEARCH_RESULTS = 50       # Max results per search
 DEFAULT_SEARCH_RESULTS = 20
@@ -294,7 +306,7 @@ def _validate_mcp_path(path: str) -> None:
     # Imported lazily: auth imports config, so a top-level import here would cycle.
     from .auth import _AUTH_EXEMPT_PATHS
 
-    reserved_prefixes = ("/oauth", "/.well-known", UPLOAD_ROUTE_PREFIX, DOWNLOAD_ROUTE_PREFIX)
+    reserved_prefixes = ("/oauth", "/.well-known", UPLOAD_ROUTE_PREFIX, DOWNLOAD_ROUTE_PREFIX, BRIDGE_ROUTE)
     collides = path in _AUTH_EXEMPT_PATHS or any(
         path == prefix or path.startswith(prefix + "/") for prefix in reserved_prefixes
     )
@@ -302,7 +314,7 @@ def _validate_mcp_path(path: str) -> None:
         raise ValueError(
             f"VAULT_MCP_PATH {path!r} collides with an authentication-exempt route; "
             "mounting there would serve the vault without auth. Choose a path that is "
-            "not /health and not under /oauth, /.well-known, /upload or /download."
+            "not /health and not under /oauth, /.well-known, /upload, /download or /bridge."
         )
 
 
@@ -379,6 +391,8 @@ def validate_config() -> None:
     _validate_semantic_settings()
     if signed_download_enabled():
         _validate_download_settings()
+    if bridge_enabled():
+        _validate_bridge_settings()
     # Imported lazily: cf_access imports config, so a top-level import here would cycle.
     # A no-op unless Cloudflare Access mode is on (both settings set).
     from .cf_access import validate_cf_access_config
@@ -424,6 +438,29 @@ def _validate_upload_settings() -> None:
         f"VAULT_UPLOAD_STAGING_DIR resolves inside the vault ({staging}); the vault tools "
         "could reach the grants. Choose a path outside VAULT_PATH."
     )
+
+
+def _validate_bridge_settings() -> None:
+    """Fail closed on a bridge token that is guessable, unusable or opens more than the bridge.
+
+    The messages never repeat the value.
+    """
+    if not re.fullmatch(r"[A-Za-z0-9_-]{32,256}", VAULT_MCP_BRIDGE_TOKEN):
+        # It travels as a WebSocket subprotocol, which allows no spaces or separators.
+        raise ValueError(
+            "VAULT_MCP_BRIDGE_TOKEN must be 32 to 256 letters, digits, '-' or '_'; "
+            "generate one with: openssl rand -hex 32"
+        )
+    if VAULT_MCP_BRIDGE_TOKEN in (VAULT_MCP_TOKEN, VAULT_OAUTH_PASSWORD, VAULT_OAUTH_CLIENT_SECRET):
+        raise ValueError(
+            "VAULT_MCP_BRIDGE_TOKEN must not repeat another secret: it is stored on every device "
+            "and must open only the bridge"
+        )
+    if VAULT_MCP_CF_ACCESS_TEAM_DOMAIN and VAULT_MCP_CF_ACCESS_AUD:
+        raise ValueError(
+            "VAULT_MCP_BRIDGE_TOKEN cannot be used in Cloudflare Access mode: the plugin cannot "
+            "pass Cloudflare's sign-in"
+        )
 
 
 def _validate_download_settings() -> None:

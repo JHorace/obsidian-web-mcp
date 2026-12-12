@@ -473,3 +473,68 @@ def test_dry_run_reaches_the_registered_tool(linked_vault):
     assert result["dry_run"] is True
     assert "linker.md" in result["links"]["diffs"]
     assert _snapshot(linked_vault) == before
+
+
+# --- links in tables, and links that give only the end of a path ----------------------
+
+
+def test_links_in_a_table_follow_a_rename(linked_vault):
+    (linked_vault / "table.md").write_text(
+        "| a |\n|---|\n| [[target\\|shown]] |\n| ![[target#Part\\|200]] |\n| [[other\\|x]] |\n"
+    )
+    _move("target.md", "renamed.md")
+    assert (linked_vault / "table.md").read_text() == (
+        "| a |\n|---|\n| [[renamed\\|shown]] |\n| ![[renamed#Part\\|200]] |\n| [[other\\|x]] |\n"
+    )
+
+
+def test_a_path_link_in_a_table_follows_a_move(linked_vault):
+    (linked_vault / "table.md").write_text("| [[subfolder/deep\\|shown]] |\n")
+    _move("subfolder/deep.md", "archive/deep.md")
+    assert (linked_vault / "table.md").read_text() == "| [[archive/deep\\|shown]] |\n"
+
+
+@pytest.fixture
+def nested_vault(vault_dir):
+    (vault_dir / "a" / "b").mkdir(parents=True)
+    (vault_dir / "a" / "b" / "Note.md").write_text("x\n")
+    (vault_dir / "linker.md").write_text("[[b/Note]] [[b/Note#H|shown]]\n")
+    return vault_dir
+
+
+@pytest.mark.parametrize("source,destination,expected", [
+    ("a/b/Note.md", "a/b/New.md", "[[a/b/New]] [[a/b/New#H|shown]]\n"),
+    ("a/b/Note.md", "c/Note.md", "[[c/Note]] [[c/Note#H|shown]]\n"),
+    ("a/b", "a/z", "[[a/z/Note]] [[a/z/Note#H|shown]]\n"),
+    # Still the end of the new path, so there is nothing to repair.
+    ("a/b", "c/b", "[[b/Note]] [[b/Note#H|shown]]\n"),
+])
+def test_a_partial_path_link_follows_the_move(nested_vault, source, destination, expected):
+    preview = _move(source, destination, dry_run=True)["links"]
+    real = _move(source, destination)["links"]
+    assert (nested_vault / "linker.md").read_text() == expected
+    assert preview["links_updated"] == real["links_updated"]
+
+
+def test_a_partial_path_two_notes_share_is_reported_not_guessed(nested_vault):
+    (nested_vault / "other" / "b").mkdir(parents=True)
+    (nested_vault / "other" / "b" / "Note.md").write_text("y\n")
+    result = _move("a/b/Note.md", "c/New.md")
+    assert result["links"]["ambiguous"] == ["b/Note"]
+    assert (nested_vault / "linker.md").read_text().startswith("[[b/Note]]")
+
+
+def test_a_full_path_wins_over_the_end_of_another(nested_vault):
+    """[[b/Note]] means b/Note.md when that exists, so moving a/b/Note.md leaves it alone."""
+    (nested_vault / "b").mkdir()
+    (nested_vault / "b" / "Note.md").write_text("y\n")
+    result = _move("a/b/Note.md", "c/New.md")
+    assert result["links"]["links_updated"] == 0
+    assert result["links"]["ambiguous"] == []
+    _move("b/Note.md", "d/Note.md")
+    assert (nested_vault / "linker.md").read_text() == "[[d/Note]] [[d/Note#H|shown]]\n"
+
+
+def test_a_path_that_only_ends_alike_is_not_touched(nested_vault):
+    (nested_vault / "linker.md").write_text("[[xb/Note]]\n")
+    assert _move("a/b/Note.md", "c/New.md")["links"]["links_updated"] == 0

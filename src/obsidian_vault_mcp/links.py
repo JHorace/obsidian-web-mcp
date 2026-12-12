@@ -18,7 +18,8 @@ A **bare-basename** wikilink (``[[Shed]]``) is only touched when that basename i
 unique in the vault. Obsidian resolves an ambiguous basename by proximity to the
 linking note, and guessing wrong would silently repoint a link at a different
 note -- worse than leaving it alone. Ambiguous cases are reported back to the
-caller instead, so a human can look.
+caller instead, so a human can look. The same goes for a link that gives only the
+end of a path (``[[b/Note]]`` for ``a/b/Note.md``).
 """
 
 import logging
@@ -34,8 +35,11 @@ from .vault import resolve_vault_read_path, write_file_atomic
 logger = logging.getLogger(__name__)
 
 # [[target]], [[target|alias]], ![[target#heading]]. The target runs up to the
-# first '|' or '#'; both tails are preserved verbatim on rewrite.
-_WIKILINK = re.compile(r"(?P<embed>!?)\[\[(?P<target>[^\[\]|#\n]*)(?P<tail>[^\[\]\n]*)\]\]")
+# first '|' or '#'; both tails are preserved verbatim on rewrite. Inside a table the
+# '|' is written '\|', and that backslash belongs to the tail, not to the name.
+_WIKILINK = re.compile(
+    r"(?P<embed>!?)\[\[(?P<target>[^\[\]|#\n]*?)(?P<tail>(?:(?:\\?\||#)[^\[\]\n]*)?)\]\]"
+)
 
 # [text](url). Excludes <...> angle-bracket targets and anything with a scheme,
 # which are handled as "not a vault path" below.
@@ -61,26 +65,22 @@ def _strip_md(rel_path: str) -> str:
     return rel_path[:-3] if rel_path.endswith(".md") else rel_path
 
 
-def _basename_counts(pairs: list[tuple[str, str]], *, before_move: bool = False) -> dict[str, int]:
-    """How many notes shared each basename BEFORE the move, for the ambiguity check.
+def _notes_by_basename(pairs: list[tuple[str, str]], *, before_move: bool = False) -> dict[str, list[str]]:
+    """The notes that shared each basename BEFORE the move, for the ambiguity check.
+
+    Keys are lowercased basenames; values are vault paths, lowercased and without .md.
 
     The move has already landed by the time we run, so counting the vault as it is
     now would miss the very collision we are guarding against: rename one of two
-    `meeting.md` notes and the survivor looks unique. Undoing each pair restores
-    the pre-move picture. A dry run counts before the move, so there is nothing to undo.
+    `meeting.md` notes and the survivor looks unique. Naming each moved note by its
+    old path restores the pre-move picture. A dry run counts before the move, so there is nothing to undo.
     """
-    counts: dict[str, int] = {}
+    old_names = {} if before_move else {new: old for old, new in pairs}
+    notes: dict[str, list[str]] = {}
     for _, rel in _iter_markdown_files():
-        stem = Path(rel).stem.lower()
-        counts[stem] = counts.get(stem, 0) + 1
-    if before_move:
-        return counts
-    for old, new in pairs:
-        new_stem = Path(new).stem.lower()
-        old_stem = Path(old).stem.lower()
-        counts[new_stem] = counts.get(new_stem, 1) - 1
-        counts[old_stem] = counts.get(old_stem, 0) + 1
-    return counts
+        path = _strip_md(old_names.get(rel, rel)).lower()
+        notes.setdefault(path.rsplit("/", 1)[-1], []).append(path)
+    return notes
 
 
 def _normalize_target(target: str) -> str:
@@ -229,7 +229,7 @@ def _rewrite_content(
     content: str,
     linking_file_rel: str,
     pairs: list[tuple[str, str]],
-    unique_basenames: dict[str, int],
+    notes_by_basename: dict[str, list[str]],
     moved_to: str | None = None,
     relink: Callable[[str], str | None] | None = None,
 ) -> tuple[str, int, list[str]]:
@@ -258,8 +258,20 @@ def _rewrite_content(
         normalized = _normalize_target(target)
 
         if "/" in normalized:
-            # A path-qualified link keeps naming a path, so it follows the move.
-            new_rel = by_path.get(normalized)
+            # A path-qualified link keeps naming a path, so it follows the move. A full
+            # path wins; otherwise Obsidian takes it as the end of one.
+            notes = notes_by_basename.get(normalized.rsplit("/", 1)[-1], [])
+            if normalized in by_path or normalized in notes:
+                new_rel = by_path.get(normalized)
+            else:
+                named = [path for path in notes if path.endswith(f"/{normalized}")]
+                moved = [path for path in named if path in by_path]
+                if moved and len(named) > 1:
+                    ambiguous.append(target.strip())
+                    return match.group(0)
+                new_rel = by_path[moved[0]] if moved else None
+                if new_rel is not None and f"/{_strip_md(new_rel).lower()}".endswith(f"/{normalized}"):
+                    return match.group(0)  # still the end of the new path
             if new_rel is None:
                 return match.group(0)
             replacement = _strip_md(new_rel)
@@ -270,7 +282,7 @@ def _rewrite_content(
             new_rel = by_basename.get(normalized)
             if new_rel is None:
                 return match.group(0)
-            if unique_basenames.get(normalized, 0) > 1:
+            if len(notes_by_basename.get(normalized, [])) > 1:
                 ambiguous.append(target.strip())
                 return match.group(0)
             replacement = Path(new_rel).stem
@@ -336,7 +348,7 @@ def update_links_for_move(source: str, destination: str, *, dry_run: bool = Fals
         pairs = _moved_pairs(source, destination, before_move=dry_run)
         if not pairs:
             return summary
-        unique_basenames = _basename_counts(pairs, before_move=dry_run)
+        notes_by_basename = _notes_by_basename(pairs, before_move=dry_run)
         # The moved notes, by where the walk finds them: their old paths before a
         # dry run's move, their new paths after a real one.
         moved = {(old if dry_run else new): (old, new) for old, new in pairs}
@@ -379,7 +391,7 @@ def update_links_for_move(source: str, destination: str, *, dry_run: bool = Fals
                 continue
 
             new_content, rewrites, ambiguous = _rewrite_content(
-                content, old_rel, pairs, unique_basenames, moved_to=new_rel, relink=relink
+                content, old_rel, pairs, notes_by_basename, moved_to=new_rel, relink=relink
             )
             summary["ambiguous"].extend(ambiguous)
             if not rewrites:

@@ -27,7 +27,7 @@ Ein dritter Satz nennt den Zaehlerstand erneut.
 """
 
 ONE_WORD = {"old_text": "dritter", "new_text": "vierter"}
-APPLIED_KEYS = ["path", "changed", "dry_run", "diff", "edits_applied", "replacements", "size"]
+APPLIED_KEYS = ["path", "changed", "dry_run", "diff", "edits_applied", "replacements", "size", "content_hash"]
 
 
 def call_tool(name: str, arguments: dict) -> dict:

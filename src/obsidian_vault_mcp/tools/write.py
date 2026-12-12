@@ -13,7 +13,16 @@ from ..frontmatter_io import YAMLError
 
 from ..models import normalize_edit_aliases
 from ..serialization import dumps
-from ..vault import resolve_vault_path, read_file, write_bytes_atomic, write_file_atomic
+from ..vault import (
+    PreconditionFailed,
+    check_if_match,
+    conflict_fields,
+    content_hash,
+    read_file,
+    resolve_vault_path,
+    write_bytes_atomic,
+    write_file_atomic,
+)
 from ..write_events import fire_write
 
 logger = logging.getLogger(__name__)
@@ -25,15 +34,19 @@ def vault_write(
     create_dirs: bool = True,
     merge_frontmatter: bool = False,
     overwrite: bool = True,
+    if_match: str | None = None,
 ) -> str:
     """Write a file to the vault, optionally merging frontmatter with existing content.
 
     overwrite=False makes it create-only: an existing file is left untouched and the
     call reports it, also when two calls race for the same name, so a client that
     lost a response can retry without replacing anything.
+
+    if_match replaces the file only while it still holds the version that hash names.
     """
     try:
         resolve_vault_path(path)
+        check_if_match(path, if_match)
 
         if not overwrite and merge_frontmatter:
             # Merging needs an existing file; create-only forbids one. Refuse the
@@ -70,7 +83,9 @@ def vault_write(
                 })
 
         try:
-            is_new, size = write_file_atomic(path, content, create_dirs=create_dirs, overwrite=overwrite)
+            is_new, size = write_file_atomic(
+                path, content, create_dirs=create_dirs, overwrite=overwrite, if_match=if_match
+            )
         except FileExistsError:
             return dumps({
                 "error": f"File already exists: {path}. Set overwrite=true to replace it.",
@@ -79,7 +94,14 @@ def vault_write(
             })
 
         fire_write("created" if is_new else "updated", [path])
-        return dumps({"path": path, "created": is_new, "size": size})
+        return dumps({
+            "path": path,
+            "created": is_new,
+            "size": size,
+            "content_hash": content_hash(content.encode("utf-8")),
+        })
+    except PreconditionFailed as e:
+        return dumps({**conflict_fields(e), "path": path, "created": False})
     except ValueError as e:
         return dumps({"error": str(e), "path": path})
     except Exception as e:
@@ -361,13 +383,23 @@ def _dry_run_report(path: str, original_content: str, normalized_edits: list[dic
     return dumps(report)
 
 
-def vault_edit(path: str, edits: list[dict], dry_run: bool = False, include_diff: bool = True) -> str:
+def vault_edit(
+    path: str,
+    edits: list[dict],
+    dry_run: bool = False,
+    include_diff: bool = True,
+    if_match: str | None = None,
+) -> str:
     """Apply exact text replacements to an existing file without resending the full body.
 
     include_diff=False leaves the diff out of an applied edit's result, for a caller
     that already knows what it sent. A dry run always returns its diff.
+
+    if_match applies the edits only while the file still holds the version that hash
+    names; a dry run checks it too, so the preview refuses what the edit would.
     """
     try:
+        check_if_match(path, if_match)
         content, _ = read_file(path)
         original_content = content
 
@@ -439,7 +471,7 @@ def vault_edit(path: str, edits: list[dict], dry_run: bool = False, include_diff
 
         changed = content != original_content
         if changed:
-            write_file_atomic(path, content, create_dirs=False)
+            write_file_atomic(path, content, create_dirs=False, if_match=if_match)
             fire_write("updated", [path])
 
         result = {"path": path, "changed": changed, "dry_run": False}
@@ -448,7 +480,19 @@ def vault_edit(path: str, edits: list[dict], dry_run: bool = False, include_diff
         result["edits_applied"] = len(edits)
         result["replacements"] = replacements
         result["size"] = size
+        if changed:
+            result["content_hash"] = content_hash(content.encode("utf-8"))
         return dumps(result)
+    except PreconditionFailed as e:
+        return dumps({
+            **conflict_fields(e),
+            "path": path,
+            "changed": False,
+            "dry_run": dry_run,
+            "diff": "",
+            "edits_applied": 0,
+            "size": 0,
+        })
     except ValueError as e:
         return dumps({
             "error": str(e),
@@ -487,10 +531,15 @@ def vault_append(
     content: str,
     separator: str = "\n\n",
     create_dirs: bool = True,
+    if_match: str | None = None,
 ) -> str:
-    """Append content to a file without requiring the caller to send the full body."""
+    """Append content to a file without requiring the caller to send the full body.
+
+    With if_match, a file that changed or is gone is reported, never created.
+    """
     try:
         resolve_vault_path(path)
+        check_if_match(path, if_match)
 
         created = False
         try:
@@ -508,17 +557,29 @@ def vault_append(
 
         changed = new_content != existing_content
         if changed:
-            _, size = write_file_atomic(path, new_content, create_dirs=create_dirs)
+            _, size = write_file_atomic(path, new_content, create_dirs=create_dirs, if_match=if_match)
             fire_write("created" if created else "updated", [path])
         else:
             size = len(existing_content.encode("utf-8"))
 
-        return dumps({
+        result = {
             "path": path,
             "changed": changed,
             "created": created,
             "appended": not created and changed,
             "size": size,
+        }
+        if changed:
+            result["content_hash"] = content_hash(new_content.encode("utf-8"))
+        return dumps(result)
+    except PreconditionFailed as e:
+        return dumps({
+            **conflict_fields(e),
+            "path": path,
+            "changed": False,
+            "created": False,
+            "appended": False,
+            "size": 0,
         })
     except ValueError as e:
         return dumps({
@@ -548,8 +609,10 @@ def vault_batch_frontmatter_update(updates: list[dict]) -> str:
     for update in updates:
         file_path = update.get("path", "")
         fields = update.get("fields", {})
+        if_match = update.get("if_match")
 
         try:
+            check_if_match(file_path, if_match)
             content, _ = read_file(file_path)
             post = frontmatter.loads(content)
 
@@ -557,9 +620,15 @@ def vault_batch_frontmatter_update(updates: list[dict]) -> str:
                 post.metadata[key] = value
 
             new_content = frontmatter.dumps(post)
-            write_file_atomic(file_path, new_content, create_dirs=False)
+            write_file_atomic(file_path, new_content, create_dirs=False, if_match=if_match)
 
-            results.append({"path": file_path, "updated": True})
+            results.append({
+                "path": file_path,
+                "updated": True,
+                "content_hash": content_hash(new_content.encode("utf-8")),
+            })
+        except PreconditionFailed as e:
+            results.append({"path": file_path, "updated": False, **conflict_fields(e)})
         except FileNotFoundError:
             results.append({"path": file_path, "updated": False, "error": "File not found"})
         except ValueError as e:

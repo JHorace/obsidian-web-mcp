@@ -1,6 +1,8 @@
 """Core filesystem operations for the Obsidian vault."""
 
 import fnmatch
+import hashlib
+import io
 import os
 import shutil
 import stat
@@ -75,6 +77,47 @@ def resolve_vault_read_path(relative_path: str) -> Path:
     return path
 
 
+class PreconditionFailed(ValueError):
+    """The file is not the version the caller's if_match names, so nothing was changed.
+
+    current_hash is the hash of the file as it is now, or None when there is no such file.
+    """
+
+    def __init__(self, relative_path: str, current_hash: str | None):
+        self.current_hash = current_hash
+        reason = "no longer exists" if current_hash is None else "changed since it was read"
+        super().__init__(f"{relative_path} {reason}; nothing was changed. Read it again before retrying.")
+
+
+def content_hash(data: bytes) -> str:
+    """The version token of a file: the SHA-256 hex digest of its raw bytes."""
+    return hashlib.sha256(data).hexdigest()
+
+
+def check_if_match(relative_path: str, if_match: str | None) -> None:
+    """Raise PreconditionFailed unless the file's bytes still hash to if_match.
+
+    None means the caller set no condition. Hashes the file itself rather than trusting
+    its mtime: Obsidian Sync keeps the note's original mtime when it delivers a change.
+    """
+    if if_match is None:
+        return
+    if resolve_vault_path(relative_path).is_dir():
+        raise ValueError(f"if_match needs a file, and this is a directory: {relative_path}")
+    try:
+        with open(resolve_vault_read_path(relative_path), "rb") as f:
+            current = hashlib.file_digest(f, "sha256").hexdigest()
+    except FileNotFoundError:
+        current = None
+    if current != if_match.lower():
+        raise PreconditionFailed(relative_path, current)
+
+
+def conflict_fields(exc: PreconditionFailed) -> dict:
+    """The fields every tool's result carries when its if_match did not hold."""
+    return {"error": str(exc), "conflict": True, "current_hash": exc.current_hash}
+
+
 def _iso_timestamp(ts: float) -> str:
     """Convert a Unix timestamp to an ISO 8601 string in UTC."""
     return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
@@ -115,7 +158,9 @@ def binary_extensions() -> frozenset[str]:
 def read_file(relative_path: str, *, extract: bool = False) -> tuple[str, dict]:
     """Read a file and return (content, metadata).
 
-    Metadata keys: size (int), modified (ISO str), created (ISO str).
+    Metadata keys: size (int), modified (ISO str), created (ISO str), and content_hash,
+    the value the write tools take as if_match. The hash and the content come from one
+    read, so the hash always names the version returned.
 
     extract: offer a file that is not valid UTF-8 to the registered content extractors
     (``content_extractors``). Only the read tools pass True. Every other caller reads in
@@ -129,8 +174,12 @@ def read_file(relative_path: str, *, extract: bool = False) -> tuple[str, dict]:
         suffix = path.suffix.lower()
         if suffix in binary_extensions():
             raise BinaryFileTypeError(relative_path, suffix)
-        content = path.read_text(encoding="utf-8")
+        raw = path.read_bytes()
+        # Decoded the way read_text does, newline translation included.
+        content = io.TextIOWrapper(io.BytesIO(raw), encoding="utf-8").read()
+        version = content_hash(raw)
     except UnicodeDecodeError:
+        version = None  # extracted text is not what the file holds, so it has no version
         extracted = apply_content_extractors(relative_path, path) if extract else None
         if extracted is None:
             raise
@@ -142,6 +191,8 @@ def read_file(relative_path: str, *, extract: bool = False) -> tuple[str, dict]:
         "modified": _iso_timestamp(stat.st_mtime),
         "created": _iso_timestamp(stat.st_birthtime if hasattr(stat, "st_birthtime") else stat.st_ctime),
     }
+    if version is not None:
+        metadata["content_hash"] = version
     if from_extractor:
         # Say so in the response: the content is not what the file holds. Without this a
         # model that gets the safe decode error from vault_edit can fall back to
@@ -153,14 +204,19 @@ def read_file(relative_path: str, *, extract: bool = False) -> tuple[str, dict]:
 
 
 def write_file_atomic(
-    relative_path: str, content: str, create_dirs: bool = True, overwrite: bool = True
+    relative_path: str,
+    content: str,
+    create_dirs: bool = True,
+    overwrite: bool = True,
+    if_match: str | None = None,
 ) -> tuple[bool, int]:
     """Write content to a file atomically.
 
     Returns (is_new_file, bytes_written). Writes to a tempfile in the same
     directory then puts it in place, so readers never see a partial write.
     With overwrite=False an existing file is never replaced, not even by a
-    concurrent writer: see _place_atomic.
+    concurrent writer: see _place_atomic. With if_match, the file is replaced only if
+    it still holds the version that hash names.
     """
     suffix = Path(relative_path).suffix.lower()
     if suffix in binary_extensions():
@@ -176,7 +232,7 @@ def write_file_atomic(
         raise ValueError(
             f"Content size {len(encoded)} bytes exceeds limit of {config.MAX_CONTENT_SIZE} bytes"
         )
-    is_new = _place_atomic(relative_path, lambda f: f.write(encoded), create_dirs, overwrite)
+    is_new = _place_atomic(relative_path, lambda f: f.write(encoded), create_dirs, overwrite, if_match)
     return is_new, len(encoded)
 
 
@@ -221,8 +277,16 @@ def write_file_from_path_atomic(
     return is_new, size
 
 
-def _place_atomic(relative_path: str, fill, create_dirs: bool, overwrite: bool) -> bool:
-    """Fill a temp file next to the target, then replace or no-clobber link it into place."""
+def _place_atomic(
+    relative_path: str, fill, create_dirs: bool, overwrite: bool, if_match: str | None = None
+) -> bool:
+    """Fill a temp file next to the target, then replace or no-clobber link it into place.
+
+    if_match is checked first, so a refused write leaves nothing behind, and again right
+    before the replace. The filesystem has no compare-and-swap, so another process (a sync
+    client) writing between that last check and the replace is still overwritten.
+    """
+    check_if_match(relative_path, if_match)
     path = resolve_vault_path(relative_path)
     is_new = not path.exists()
 
@@ -236,6 +300,7 @@ def _place_atomic(relative_path: str, fill, create_dirs: bool, overwrite: bool) 
             fill(f)
             _publish_mode(path, f.fileno())
         if overwrite:
+            check_if_match(relative_path, if_match)
             os.replace(tmp_path, path)
         else:
             # Atomic create: os.link fails if the target exists (no clobber, no race).
@@ -286,14 +351,15 @@ def check_move(source: str, destination: str, create_dirs: bool = True) -> tuple
 
 
 def move_path(
-    source: str, destination: str, create_dirs: bool = True
+    source: str, destination: str, create_dirs: bool = True, if_match: str | None = None
 ) -> bool:
     """Move a file or directory from source to destination.
 
     Both paths are relative to the vault root. Raises if the destination
-    already exists.
+    already exists. With if_match, the source must still be the version it names.
     """
     src, dst = check_move(source, destination, create_dirs)
+    check_if_match(source, if_match)
 
     if create_dirs:
         dst.parent.mkdir(parents=True, exist_ok=True)
@@ -302,11 +368,13 @@ def move_path(
     return True
 
 
-def delete_path(relative_path: str) -> bool:
+def delete_path(relative_path: str, if_match: str | None = None) -> bool:
     """Soft-delete by moving the path into .trash/ at the vault root.
 
-    Refuses to delete non-empty directories.
+    Refuses to delete non-empty directories. With if_match, the file must still be the
+    version it names.
     """
+    check_if_match(relative_path, if_match)
     path = resolve_vault_path(relative_path)
 
     if not path.exists():

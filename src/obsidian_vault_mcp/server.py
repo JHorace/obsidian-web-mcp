@@ -128,6 +128,13 @@ class AccessCheckedFastMCP(FastMCP):
                 return tool.fn_metadata.convert_result(refusal)
             except Exception:
                 raise ToolError(json.loads(refusal)["error"]) from None
+        if tool is not None:
+            # FastMCP drops an argument the tool does not have. For a safety option that is
+            # the wrong way round: a misspelled if_match or dry_run would run unprotected.
+            known = tool.parameters.get("properties", {})
+            unknown = sorted(set(arguments or {}) - set(known))
+            if unknown:
+                raise ToolError(f"{name} has no argument {', '.join(unknown)}; it takes: {', '.join(known) or 'none'}")
         return await super().call_tool(name, arguments)
 
 
@@ -222,7 +229,7 @@ from .models import (
 
 @mcp.tool(
     name="vault_read",
-    description="Read a file from the Obsidian vault, returning content, metadata, and parsed YAML frontmatter.",
+    description="Read a file from the Obsidian vault, returning content, metadata, and parsed YAML frontmatter. metadata.content_hash names this version of the file: pass it as if_match when you write back.",
     annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
 )
 def vault_read(path: str) -> str:
@@ -249,7 +256,8 @@ def vault_batch_read(paths: list[str], include_content: bool = True) -> str:
         "Creates parent directories by default. Replaces an existing file unless overwrite=false: "
         "then it only creates, and an existing file is left untouched and reported, also when two "
         "calls race. Use overwrite=false for a note that must not exist yet; if it reports the file "
-        "exists, choose another name rather than retrying with overwrite=true."
+        "exists, choose another name rather than retrying with overwrite=true. When replacing a file you "
+        "have read, pass its content_hash as if_match: if it has changed since, nothing is written."
     ),
     annotations={"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
 )
@@ -259,15 +267,18 @@ def vault_write(
     create_dirs: bool = True,
     merge_frontmatter: bool = False,
     overwrite: bool = True,
+    if_match: str | None = None,
 ) -> str:
     """Write a file to the vault."""
     inp = VaultWriteInput(
         path=path, content=content, create_dirs=create_dirs,
-        merge_frontmatter=merge_frontmatter, overwrite=overwrite,
+        merge_frontmatter=merge_frontmatter, overwrite=overwrite, if_match=if_match,
     )
     return run_audited(
         "vault_write",
-        lambda: _vault_write(inp.path, inp.content, inp.create_dirs, inp.merge_frontmatter, inp.overwrite),
+        lambda: _vault_write(
+            inp.path, inp.content, inp.create_dirs, inp.merge_frontmatter, inp.overwrite, inp.if_match
+        ),
         path=inp.path,
     )
 
@@ -381,7 +392,8 @@ if config.signed_download_enabled():
         "and dry_run simulates that same in-order apply (each old_text is matched against the running document "
         "the earlier edits produce), so its diff and match counts predict the real apply, including chained edits. "
         "Set include_diff=false to leave the diff out of the result when you don't need to see the change; "
-        "a dry run always shows it."
+        "a dry run always shows it. Pass if_match (the content_hash from your read) to edit only if the file "
+        "has not changed since."
     ),
     annotations={"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
 )
@@ -390,15 +402,20 @@ def vault_edit(
     edits: list[VaultEditOperationInput],
     dry_run: bool = False,
     include_diff: bool = True,
+    if_match: str | None = None,
 ) -> str:
     """Patch a file with exact text replacements."""
-    inp = VaultEditInput(path=path, edits=edits, dry_run=dry_run, include_diff=include_diff)
+    inp = VaultEditInput(path=path, edits=edits, dry_run=dry_run, include_diff=include_diff, if_match=if_match)
     if inp.dry_run:
         # A dry run writes nothing; don't record it as a mutation.
-        return _vault_edit(inp.path, [edit.model_dump() for edit in inp.edits], inp.dry_run, inp.include_diff)
+        return _vault_edit(
+            inp.path, [edit.model_dump() for edit in inp.edits], inp.dry_run, inp.include_diff, inp.if_match
+        )
     return run_audited(
         "vault_edit",
-        lambda: _vault_edit(inp.path, [edit.model_dump() for edit in inp.edits], inp.dry_run, inp.include_diff),
+        lambda: _vault_edit(
+            inp.path, [edit.model_dump() for edit in inp.edits], inp.dry_run, inp.include_diff, inp.if_match
+        ),
         path=inp.path,
     )
 
@@ -407,23 +424,30 @@ def vault_edit(
     name="vault_append",
     description=(
         "Append content to a vault file without sending the existing file body. Use this for token-efficient "
-        "additions; creates the file when it does not exist."
+        "additions; creates the file when it does not exist. With if_match (the content_hash from a read), "
+        "appends only if the file has not changed since."
     ),
     annotations={"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
 )
-def vault_append(path: str, content: str, separator: str = "\n\n", create_dirs: bool = True) -> str:
+def vault_append(
+    path: str,
+    content: str,
+    separator: str = "\n\n",
+    create_dirs: bool = True,
+    if_match: str | None = None,
+) -> str:
     """Append content to a file."""
-    inp = VaultAppendInput(path=path, content=content, separator=separator, create_dirs=create_dirs)
+    inp = VaultAppendInput(path=path, content=content, separator=separator, create_dirs=create_dirs, if_match=if_match)
     return run_audited(
         "vault_append",
-        lambda: _vault_append(inp.path, inp.content, inp.separator, inp.create_dirs),
+        lambda: _vault_append(inp.path, inp.content, inp.separator, inp.create_dirs, inp.if_match),
         path=inp.path,
     )
 
 
 @mcp.tool(
     name="vault_batch_frontmatter_update",
-    description="Update YAML frontmatter fields on multiple files without changing body content. Each update merges new fields into existing frontmatter.",
+    description="Update YAML frontmatter fields on multiple files without changing body content. Each update merges new fields into existing frontmatter, and may carry if_match (the content_hash from a read): that file is then updated only if it has not changed since.",
     annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
 )
 def vault_batch_frontmatter_update(updates: list[dict]) -> str:
@@ -499,18 +523,26 @@ def vault_list(
 
 @mcp.tool(
     name="vault_move",
-    description="Move or rename a file or directory within the vault. Validates both source and destination paths. Links that pointed at the moved note are repointed, the way Obsidian does on a rename. dry_run returns the files and links that would change, with a diff for each, without moving or writing anything.",
+    description="Move or rename a file or directory within the vault. Validates both source and destination paths. Links that pointed at the moved note are repointed, the way Obsidian does on a rename. dry_run returns the files and links that would change, with a diff for each, without moving or writing anything. if_match (the content_hash from a read; files only) moves it only if it has not changed since.",
     annotations={"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
 )
-def vault_move(source: str, destination: str, create_dirs: bool = True, dry_run: bool = False) -> str:
+def vault_move(
+    source: str,
+    destination: str,
+    create_dirs: bool = True,
+    dry_run: bool = False,
+    if_match: str | None = None,
+) -> str:
     """Move a file or directory."""
-    inp = VaultMoveInput(source=source, destination=destination, create_dirs=create_dirs, dry_run=dry_run)
+    inp = VaultMoveInput(
+        source=source, destination=destination, create_dirs=create_dirs, dry_run=dry_run, if_match=if_match
+    )
     if inp.dry_run:
         # A dry run writes nothing; don't record it as a mutation.
-        return _vault_move(inp.source, inp.destination, inp.create_dirs, dry_run=True)
+        return _vault_move(inp.source, inp.destination, inp.create_dirs, dry_run=True, if_match=inp.if_match)
     return run_audited(
         "vault_move",
-        lambda: _vault_move(inp.source, inp.destination, inp.create_dirs),
+        lambda: _vault_move(inp.source, inp.destination, inp.create_dirs, if_match=inp.if_match),
         source=inp.source,
         destination=inp.destination,
     )
@@ -518,15 +550,15 @@ def vault_move(source: str, destination: str, create_dirs: bool = True, dry_run:
 
 @mcp.tool(
     name="vault_delete",
-    description="Delete a file by moving it to .trash/ in the vault root. Requires confirm=true as a safety gate. Does NOT hard delete.",
+    description="Delete a file by moving it to .trash/ in the vault root. Requires confirm=true as a safety gate. Does NOT hard delete. With if_match (the content_hash from a read), deletes only if the file has not changed since.",
     annotations={"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
 )
-def vault_delete(path: str, confirm: bool = False) -> str:
+def vault_delete(path: str, confirm: bool = False, if_match: str | None = None) -> str:
     """Delete a file (move to .trash/)."""
-    inp = VaultDeleteInput(path=path, confirm=confirm)
+    inp = VaultDeleteInput(path=path, confirm=confirm, if_match=if_match)
     return run_audited(
         "vault_delete",
-        lambda: _vault_delete(inp.path, inp.confirm),
+        lambda: _vault_delete(inp.path, inp.confirm, inp.if_match),
         path=inp.path,
     )
 

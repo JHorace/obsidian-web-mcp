@@ -192,6 +192,17 @@ Found a vulnerability? Please report it privately rather than opening a public i
 | `vault_analytics_summary` | Compact vault-hygiene summary: counts and examples of missing frontmatter, broken wikilinks, near-duplicate tag variants, and non-UTF-8 files |
 | `vault_analytics_findings` | Detailed findings for one analytics category (`frontmatter_missing`, `required_frontmatter_missing`, `broken_wikilinks`, `suspicious_tag_variants`, `encoding_issues`, `oversized_files`) |
 
+### Writing only if a note is unchanged
+
+Obsidian Sync, or you on your phone, can change a note between the moment Claude reads it and the moment it writes. `vault_read` and `vault_batch_read` return `metadata.content_hash`, the SHA-256 of the file's bytes. Pass it back as `if_match` on `vault_write`, `vault_edit`, `vault_append`, `vault_move` or `vault_delete`, or inside an entry of `vault_batch_frontmatter_update`. If the file has changed since, or is gone, nothing is changed and the result has `"conflict": true` with the file's `current_hash`. Write, edit, append and frontmatter results return the new `content_hash`, so a series of edits needs no re-read.
+
+- `if_match` is optional; without it every tool works as before.
+- The check compares content, not the modified time, which Sync preserves.
+- It runs again right before the file is replaced. A filesystem has no compare-and-swap, so another program writing in the instant between that check and the replace is still overwritten.
+- On `vault_move` it covers the moved file only, not the notes whose links are repointed, and it cannot be used on a directory.
+
+A tool call with an argument the tool does not have is refused with an error naming it, so a misspelled `if_match` or `dry_run` never runs unprotected.
+
 ## Prerequisites
 
 - Python 3.12+

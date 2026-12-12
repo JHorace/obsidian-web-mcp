@@ -29,7 +29,8 @@ selects the first. Then:
   device -> server  {"type": "response", "id", "ok": true, "result": {...}}
                     {"type": "response", "id", "ok": false, "error": "<text>"}
 
-Methods: ``open_note`` with params {"path", "heading" (or null), "new_tab"}.
+Methods: ``open_note`` with params {"path", "heading" (or null), "new_tab"}. When a heading
+was asked for, the result holds {"heading_found": true|false}; the note opens either way.
 Messages of an unknown type are ignored, so either side can be upgraded first.
 """
 

@@ -2,7 +2,16 @@
 
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    TypeAdapter,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 # File content is written byte for byte. The models strip surrounding whitespace from their
 # string fields, which is right for paths and names and wrong for a note: stripped, every
@@ -17,6 +26,16 @@ from .config import (
     MAX_CONTENT_SIZE,
     MAX_LIST_DEPTH,
     MAX_SEARCH_RESULTS,
+)
+
+
+# The version a write expects to replace: the content_hash a read returned (SHA-256 hex).
+ContentHash = Annotated[str, StringConstraints(strip_whitespace=True, pattern=r"^[0-9a-fA-F]{64}$")]
+_CONTENT_HASH = TypeAdapter(ContentHash)
+
+_IF_MATCH_HELP = (
+    "content_hash from an earlier read of this file. If the file has changed since, or is gone, "
+    "nothing is changed and the call reports a conflict"
 )
 
 
@@ -64,6 +83,13 @@ class VaultWriteInput(BaseModel):
             "calls) and the call reports it instead"
         ),
     )
+    if_match: ContentHash | None = Field(default=None, description=_IF_MATCH_HELP)
+
+    @model_validator(mode="after")
+    def _if_match_needs_overwrite(self):
+        if self.if_match is not None and not self.overwrite:
+            raise ValueError("if_match needs an existing file and overwrite=false forbids one; use one or the other")
+        return self
 
 
 class VaultWriteBinaryInput(BaseModel):
@@ -223,6 +249,7 @@ class VaultEditInput(BaseModel):
         default=True,
         description="If false, leave the diff out of an applied edit's result; a dry run always includes it",
     )
+    if_match: ContentHash | None = Field(default=None, description=_IF_MATCH_HELP)
 
 
 class VaultAppendInput(BaseModel):
@@ -250,6 +277,7 @@ class VaultAppendInput(BaseModel):
         default=True,
         description="Create parent directories if they don't exist",
     )
+    if_match: ContentHash | None = Field(default=None, description=_IF_MATCH_HELP)
 
 
 class VaultListInput(BaseModel):
@@ -308,6 +336,7 @@ class VaultMoveInput(BaseModel):
         default=False,
         description="Preview the link rewrites and their diffs without moving or writing anything",
     )
+    if_match: ContentHash | None = Field(default=None, description=_IF_MATCH_HELP)
 
 
 class VaultDeleteInput(BaseModel):
@@ -325,6 +354,7 @@ class VaultDeleteInput(BaseModel):
         ...,
         description="Must be true to execute deletion -- safety gate to prevent accidental deletes",
     )
+    if_match: ContentHash | None = Field(default=None, description=_IF_MATCH_HELP)
 
 
 class VaultSearchInput(BaseModel):
@@ -422,7 +452,10 @@ class VaultBatchFrontmatterUpdateInput(BaseModel):
 
     updates: list[dict] = Field(
         ...,
-        description="List of updates, each a dict with 'path' (str) and 'fields' (dict of key-value pairs to set)",
+        description=(
+            "List of updates, each a dict with 'path' (str), 'fields' (dict of key-value pairs to set) and "
+            "optionally 'if_match' (content_hash from an earlier read; a file changed since is left alone)"
+        ),
         min_length=1,
         max_length=MAX_BATCH_SIZE,
     )
@@ -435,6 +468,14 @@ class VaultBatchFrontmatterUpdateInput(BaseModel):
                 raise ValueError(f"updates[{i}] must contain a 'path' key with a string value")
             if "fields" not in item or not isinstance(item["fields"], dict):
                 raise ValueError(f"updates[{i}] must contain a 'fields' key with a dict value")
+            unknown = sorted(str(key) for key in item.keys() - {"path", "fields", "if_match"})
+            if unknown:
+                raise ValueError(f"updates[{i}] has unknown keys {unknown}; use path, fields and if_match")
+            if item.get("if_match") is not None:
+                try:
+                    item["if_match"] = _CONTENT_HASH.validate_python(item["if_match"])
+                except ValidationError:
+                    raise ValueError(f"updates[{i}] if_match must be a content_hash from a read (64 hex characters)")
         return v
 
 

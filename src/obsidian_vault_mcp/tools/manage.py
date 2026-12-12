@@ -4,7 +4,15 @@ import logging
 
 from ..links import update_links_for_move
 from ..serialization import dumps
-from ..vault import check_move, list_directory, move_path, delete_path
+from ..vault import (
+    PreconditionFailed,
+    check_if_match,
+    check_move,
+    conflict_fields,
+    delete_path,
+    list_directory,
+    move_path,
+)
 from ..write_events import fire_write
 
 logger = logging.getLogger(__name__)
@@ -36,7 +44,13 @@ def vault_list(
         return dumps({"error": str(e)})
 
 
-def vault_move(source: str, destination: str, create_dirs: bool = True, dry_run: bool = False) -> str:
+def vault_move(
+    source: str,
+    destination: str,
+    create_dirs: bool = True,
+    dry_run: bool = False,
+    if_match: str | None = None,
+) -> str:
     """Move or rename a file or directory within the vault.
 
     Every reference to the moved note is repointed afterwards, the way Obsidian
@@ -47,10 +61,14 @@ def vault_move(source: str, destination: str, create_dirs: bool = True, dry_run:
     dry_run moves nothing and writes nothing. It checks the move would be allowed
     and returns the same links summary plus a diff for each file, so the caller
     sees how many notes a move would edit before making it.
+
+    if_match covers the moved file only, not the notes whose links are repointed, and
+    cannot be used for a directory.
     """
     try:
         if dry_run:
             check_move(source, destination, create_dirs)
+            check_if_match(source, if_match)
             return dumps({
                 "source": source,
                 "destination": destination,
@@ -58,7 +76,7 @@ def vault_move(source: str, destination: str, create_dirs: bool = True, dry_run:
                 "dry_run": True,
                 "links": update_links_for_move(source, destination, dry_run=True),
             })
-        moved = move_path(source, destination, create_dirs=create_dirs)
+        moved = move_path(source, destination, create_dirs=create_dirs, if_match=if_match)
         if moved:
             fire_write("moved", [source, destination])
         result = {"source": source, "destination": destination, "moved": moved}
@@ -69,6 +87,8 @@ def vault_move(source: str, destination: str, create_dirs: bool = True, dry_run:
             if summary["files_updated"]:
                 fire_write("updated", summary["files"])
         return dumps(result)
+    except PreconditionFailed as e:
+        return dumps({**conflict_fields(e), "source": source, "destination": destination, "moved": False})
     except ValueError as e:
         return dumps({"error": str(e), "source": source, "destination": destination})
     except Exception as e:
@@ -76,7 +96,7 @@ def vault_move(source: str, destination: str, create_dirs: bool = True, dry_run:
         return dumps({"error": str(e), "source": source, "destination": destination})
 
 
-def vault_delete(path: str, confirm: bool = False) -> str:
+def vault_delete(path: str, confirm: bool = False, if_match: str | None = None) -> str:
     """Delete a file by moving it to .trash/ in the vault."""
     if not confirm:
         return dumps({
@@ -85,10 +105,12 @@ def vault_delete(path: str, confirm: bool = False) -> str:
         })
 
     try:
-        deleted = delete_path(path)
+        deleted = delete_path(path, if_match=if_match)
         if deleted:
             fire_write("deleted", [path])
         return dumps({"path": path, "deleted": deleted})
+    except PreconditionFailed as e:
+        return dumps({**conflict_fields(e), "path": path, "deleted": False})
     except ValueError as e:
         return dumps({"error": str(e), "path": path})
     except Exception as e:

@@ -183,6 +183,8 @@ Found a vulnerability? Please report it privately rather than opening a public i
 | `vault_list` | List directory contents with recursion depth, glob filtering, and file/dir toggles |
 | `vault_move` | Move or rename a file or directory within the vault, repointing the links that pointed at it the way Obsidian does on a rename; `dry_run` previews the link rewrites with a diff per file |
 | `vault_delete` | Soft-delete a file by moving it to `.trash/` (requires explicit confirmation) |
+| `vault_ui_devices` | **Off by default.** List the devices whose Obsidian app is connected to the [UI bridge](#ui-bridge) |
+| `vault_ui_open_note` | **Off by default.** Show a note, optionally at a heading, in a connected Obsidian app; changes nothing in the vault. See [UI bridge](#ui-bridge) |
 | `vault_canvas_read` | Read an Obsidian `.canvas` file and return its parsed nodes and edges |
 | `vault_canvas_add_node` | Append a node to a `.canvas` file (created if missing); generates an id when omitted and preserves unknown node fields |
 | `vault_canvas_add_edge` | Append an edge to an existing `.canvas` file; both endpoints must reference existing node ids |
@@ -266,6 +268,7 @@ All configuration is via environment variables:
 | `VAULT_AUDIT_LOG_PATH` | No | (none) | Append-only JSONL audit log of vault mutations. When set, every mutation appends one record; empty disables auditing. The raw bearer token is never written -- only its SHA-256 hash. Must resolve **outside** the vault and be writable; otherwise the server **fails closed** at startup. See [Audit logging](#audit-logging). |
 | `VAULT_AUDIT_LOG_INCLUDE_READS` | No | `false` | Also record read/search operations (`1`/`true`/`yes`/`on`). Off by default; mutations are always logged once the audit log is enabled. |
 | `VAULT_EXTRA_BINARY_MEDIA_TYPES_JSON` | No | (none) | Extra media types for `vault_write_binary` and signed uploads, as a JSON object mapping a media type to its extensions, e.g. `{"application/vnd.openxmlformats-officedocument.wordprocessingml.document": [".docx"]}`. Only adds to the built-in images and PDF, never replaces them. **Validated at startup:** malformed JSON, a value that is not a list, an extension without a leading dot, or a text extension the write tools own (`.md`, `.markdown`, `.canvas`, `.base`, `.txt`) or `.svg` stops the server with the variable's name. |
+| `VAULT_MCP_BRIDGE_TOKEN` | No | (none) | Turns on the [UI bridge](#ui-bridge) and is the token the Obsidian plugin connects with. 32 to 256 letters, digits, `-` or `_`; must not repeat another secret. **Validated at startup.** Needs the `bridge` extra |
 | `VAULT_UPLOAD_MAX_BYTES` | No | `100000000` | Largest file a signed upload URL can accept. Independent of the 10 MB `vault_write_binary` limit, because the body streams to disk instead of travelling base64-encoded through a tool argument. |
 | `VAULT_UPLOAD_URL_SECRET` | No | _(none)_ | **Master switch for signed uploads.** HMAC key for upload URLs. With it unset there is no upload tool, no upload route and no bearer-exempt path; there is no fallback to `VAULT_MCP_TOKEN`. |
 | `VAULT_UPLOAD_URL_TTL_SECONDS` | No | `900` | Default lifetime of an upload URL. |
@@ -322,6 +325,24 @@ The URL is valid once, for the declared path, media type and size, until it expi
 2. It fetches the bytes: `curl -fsS -o file.pdf "<download_url>"`.
 
 The URL works for exactly the file it was issued for until it expires, and can be fetched again in that time; keep the lifetime short. If the file changes, moves or is replaced before a fetch opens it, the URL answers 409 or 404 and serves nothing; request a new one. A write into the file while it is being served is not detected. Set `VAULT_MCP_PUBLIC_URL` so the returned URL points at your public hostname. The signed URL is a credential while it lives: the server never logs the signature.
+
+## UI bridge
+
+The vault tools work on files, so they cannot put a note in front of you. With the bridge, an Obsidian plugin on your laptop or phone keeps a WebSocket open to the server at `/bridge`, and Claude can ask that app to open a note. The device connects out, so nothing has to reach into your network.
+
+**Off by default.** Install the extra (`pip install "obsidian-web-mcp[bridge]"`, which adds `websockets`), then set a token of its own:
+
+```bash
+export VAULT_MCP_BRIDGE_TOKEN="$(openssl rand -hex 32)"
+```
+
+- **What the token opens.** Only the bridge. Whoever holds it can pose as one of your devices and see which notes Claude asks to open, but cannot read or change the vault. The vault token does not open the bridge, and the server refuses to start if the two are the same.
+- **What a device can do.** Answer requests and say that it came to the front. It cannot start anything on the server.
+- **Which device.** The one connected or focused last, unless the call names one. At most 10 at a time.
+- **Proxies.** Caddy and Cloudflare pass WebSockets through without extra settings. The token travels in the `Sec-WebSocket-Protocol` header, not the URL; if you log request headers at the proxy, leave that one out.
+- **Cloudflare Access mode.** Not supported together: the plugin cannot pass Cloudflare's sign-in.
+
+The message format is documented at the top of `src/obsidian_vault_mcp/bridge.py`.
 
 ## Audit logging
 

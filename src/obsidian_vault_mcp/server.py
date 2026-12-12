@@ -641,7 +641,8 @@ def vault_analytics_summary(
     description=(
         "Return detailed findings for one vault analytics category: frontmatter_missing, "
         "required_frontmatter_missing, broken_wikilinks, suspicious_tag_variants, encoding_issues, "
-        "or oversized_files. Read-only."
+        "or oversized_files. Read-only. A broken_wikilinks result with status alias_not_linkable names a note by "
+        "its alias, which Obsidian does not resolve; suggested_link is the form that works."
     ),
     annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
 )

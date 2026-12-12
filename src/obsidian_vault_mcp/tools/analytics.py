@@ -13,6 +13,7 @@ import posixpath
 import re
 from collections import Counter, defaultdict
 from pathlib import Path
+from typing import NamedTuple
 
 import frontmatter
 
@@ -24,10 +25,26 @@ logger = logging.getLogger(__name__)
 
 WIKILINK_RE = re.compile(r"\[\[([^\]]+)\]\]")
 
+# A frontmatter block at the very top of a note.
+_FRONTMATTER_RE = re.compile(r"\A---[ \t]*\n(?:.*?\n)?---[ \t]*(?:\n|\Z)", re.DOTALL)
+# A code fence, also inside a list item or a blockquote.
+_FENCE_RE = re.compile(r"[ \t>]*(?:(?:[-*+]|\d+[.)])[ \t]+)*(`{3,}|~{3,})(.*)")
+_NOT_NEWLINE_RE = re.compile(r"[^\n]")
+_BLANK_LINE_RE = re.compile(r"\n[ \t]*\n")
+_BACKTICKS_RE = re.compile(r"`+")
+
 # Per-file read cap for analysis, aligned with the 1 MB write cap. A file over this is read
 # only up to the cap (so top-of-file frontmatter still parses) and separately surfaced as an
 # "oversized_files" finding -- one giant note can't spike memory on a tunnel-reachable server.
 _MAX_ANALYZE_BYTES = config.MAX_CONTENT_SIZE
+
+
+class LinkIndex(NamedTuple):
+    """Every name a link can be matched against, lowercased, with the files it names."""
+
+    basenames: dict[str, list[str]]
+    paths: dict[str, str]
+    aliases: dict[str, list[str]]
 
 
 def _vault_root() -> Path:
@@ -77,13 +94,99 @@ def _scan_encoding_issues(path_prefix: str = "", max_results: int = 100) -> list
     return issues
 
 
-def _load_posts(path_prefix: str = "") -> tuple[list[dict], dict[str, list[str]], dict[str, str]]:
+def _blank(text: str) -> str:
+    """The same text with everything but its newlines replaced by spaces."""
+    return _NOT_NEWLINE_RE.sub(" ", text)
+
+
+def _blank_fences(text: str) -> str:
+    """Blank fenced code blocks; one that is never closed runs to the end, as in Obsidian."""
+    lines = text.split("\n")
+    fence = ""
+    for i, line in enumerate(lines):
+        match = _FENCE_RE.match(line)
+        if fence:
+            # Closed by a fence of the same character, at least as long, with nothing after it.
+            if match and match[1].startswith(fence) and not match[2].strip():
+                fence = ""
+            lines[i] = " " * len(line)
+        elif match and not (match[1][0] == "`" and "`" in match[2]):
+            fence = match[1]
+            lines[i] = " " * len(line)
+    return "\n".join(lines)
+
+
+def _blank_inline_code(paragraph: str) -> str:
+    """Blank `code spans`: a run of backticks up to the next run of the same length."""
+    runs = [match.span() for match in _BACKTICKS_RE.finditer(paragraph)]
+    if len(runs) < 2:
+        return paragraph
+    # closes[i]: the next run as long as run i. Filled from the back, so a note full of
+    # unmatched backticks stays linear.
+    closes: list[int | None] = [None] * len(runs)
+    next_of_length: dict[int, int] = {}
+    for i in range(len(runs) - 1, -1, -1):
+        length = runs[i][1] - runs[i][0]
+        closes[i] = next_of_length.get(length)
+        next_of_length[length] = i
+
+    out: list[str] = []
+    position = i = 0
+    while i < len(runs):
+        close = closes[i]
+        start = runs[i][0]
+        if close is None or (start > 0 and paragraph[start - 1] == "\\"):
+            i += 1
+            continue
+        end = runs[close][1]
+        out += [paragraph[position:start], _blank(paragraph[start:end])]
+        position = end
+        i = close + 1
+    out.append(paragraph[position:])
+    return "".join(out)
+
+
+def _link_text(raw: str) -> str:
+    """The note with frontmatter and code blanked out, so only real links are left.
+
+    Blanked, not removed: every offset, and so every reported line and column, is still
+    the one in the file.
+    """
+    text = _FRONTMATTER_RE.sub(lambda match: _blank(match[0]), raw, count=1)
+    text = _blank_fences(text)
+    # A code span cannot cross a blank line.
+    out: list[str] = []
+    position = 0
+    for gap in _BLANK_LINE_RE.finditer(text):
+        out += [_blank_inline_code(text[position:gap.start()]), gap[0]]
+        position = gap.end()
+    out.append(_blank_inline_code(text[position:]))
+    return "".join(out)
+
+
+def _extract_aliases(frontmatter_data: dict) -> list[str]:
+    """The note's aliases: a list, or a comma-separated string."""
+    aliases = frontmatter_data.get("aliases") or []
+    if isinstance(aliases, str):
+        aliases = aliases.split(",")
+    if not isinstance(aliases, list):
+        return []
+    return [str(alias).strip() for alias in aliases if alias is not None and str(alias).strip()]
+
+
+def _load_posts(path_prefix: str = "") -> tuple[list[dict], LinkIndex]:
+    """The notes under the prefix, and what links can resolve to across the whole vault.
+
+    The index ignores the prefix: a note in the folder may link to any note outside it.
+    """
     vault_root = _vault_root()
-    files = _iter_vault_files(path_prefix, "*.md")
-    vault_files = _iter_vault_files(path_prefix, "*")
+    in_scope = set(_iter_vault_files(path_prefix, "*.md"))
+    vault_files = _iter_vault_files("", "*")
+    files = [path for path in vault_files if path.suffix == ".md"]
     posts: list[dict] = []
     basename_index: dict[str, list[str]] = defaultdict(list)
     path_index: dict[str, str] = {}
+    alias_index: dict[str, list[str]] = defaultdict(list)
 
     for path in vault_files:
         rel = str(path.relative_to(vault_root)).replace("\\", "/")
@@ -107,23 +210,26 @@ def _load_posts(path_prefix: str = "") -> tuple[list[dict], dict[str, list[str]]
                 raw = path.read_text(encoding="utf-8")
             post = frontmatter.loads(raw)
             metadata = dict(post.metadata)
-            body = post.content
         except UnicodeDecodeError:
             metadata = {}
-            body = ""
+            raw = ""
         except Exception:
             with path.open("r", encoding="utf-8", errors="ignore") as handle:
-                body = handle.read(_MAX_ANALYZE_BYTES)
+                raw = handle.read(_MAX_ANALYZE_BYTES)
             metadata = {}
-        posts.append(
-            {
-                "path": rel,
-                "body": body,
-                "frontmatter": metadata,
-            }
-        )
+        for alias in _extract_aliases(metadata):
+            if rel not in alias_index[alias.lower()]:
+                alias_index[alias.lower()].append(rel)
+        if path in in_scope:
+            posts.append(
+                {
+                    "path": rel,
+                    "link_text": _link_text(raw),
+                    "frontmatter": metadata,
+                }
+            )
 
-    return posts, basename_index, path_index
+    return posts, LinkIndex(basename_index, path_index, alias_index)
 
 
 def _oversized_files(path_prefix: str = "", max_results: int = 100) -> list[dict]:
@@ -157,7 +263,10 @@ def _extract_tags(frontmatter_data: dict) -> list[str]:
 
 
 def _split_wikilink_target(target: str) -> str:
-    clean = target.split("|", 1)[0].split("#", 1)[0].strip()
+    clean = target.split("|", 1)[0]
+    if "|" in target:
+        clean = clean.removesuffix("\\")  # inside a table the pipe is written \|
+    clean = clean.split("#", 1)[0].strip()
     return clean.replace("\\", "/")
 
 
@@ -187,8 +296,7 @@ def _candidate_lookup_key(relative_candidate: str) -> str:
 def _classify_wikilink_target(
     source_path: str,
     target: str,
-    basename_index: dict[str, list[str]],
-    path_index: dict[str, str],
+    index: LinkIndex,
 ) -> dict:
     clean = _split_wikilink_target(target)
     if not clean:
@@ -196,7 +304,7 @@ def _classify_wikilink_target(
 
     relative_candidate = _normalize_relative_candidate(source_path, clean)
     if relative_candidate is not None:
-        exact_match = path_index.get(_candidate_lookup_key(relative_candidate))
+        exact_match = index.paths.get(_candidate_lookup_key(relative_candidate))
         if exact_match:
             return {
                 "status": "ok_exact",
@@ -204,7 +312,9 @@ def _classify_wikilink_target(
                 "resolved_candidate": exact_match,
             }
 
-    basename_matches = basename_index.get(Path(clean).stem.lower(), [])
+    # The whole name first: in [[v1.2 notes]] the dot is part of the title, not an extension.
+    name = posixpath.basename(clean).lower()
+    basename_matches = index.basenames.get(name) or index.basenames.get(Path(name).stem, [])
     if "/" not in clean and "." not in Path(clean).name:
         if len(basename_matches) == 1:
             result = {
@@ -221,7 +331,17 @@ def _classify_wikilink_target(
                 "match_count": len(basename_matches),
                 "candidates": basename_matches[:5],
             }
-        return {"status": "missing_target", "target": target}
+        return _alias_match(target, clean, index) or {"status": "missing_target", "target": target}
+
+    # Obsidian also resolves the end of a path: [[b/Note]] finds a/b/Note.md.
+    if relative_candidate is not None and not clean.startswith(("/", "./", "../")):
+        key = f"/{relative_candidate}".lower()
+        ending = [path for path in basename_matches if path.lower().endswith((key, f"{key}.md"))]
+        if len(ending) == 1:
+            return {"status": "ok_path_ending", "target": target, "resolved_candidate": ending[0]}
+
+    if "/" not in clean and (alias_match := _alias_match(target, clean, index)):
+        return alias_match
 
     if len(basename_matches) == 1:
         result = {
@@ -248,6 +368,32 @@ def _classify_wikilink_target(
     if relative_candidate is not None:
         result["requested_candidate"] = relative_candidate
     return result
+
+
+def _alias_match(target: str, clean: str, index: LinkIndex) -> dict | None:
+    """The finding for a link that names a note by its alias, or None.
+
+    Still a finding: Obsidian resolves links by file name only, so clicking [[Alias]]
+    creates a new empty note. The link that works is [[Note|Alias]], which is suggested
+    when one note has the alias.
+    """
+    notes = index.aliases.get(clean.lower(), [])
+    if not notes:
+        return None
+    result = {"status": "alias_not_linkable", "target": target, "match_count": len(notes)}
+    if len(notes) > 1:
+        return {**result, "candidates": notes[:5]}
+    note = notes[0]
+    stem = Path(note).stem
+    name = stem if len(index.basenames.get(stem.lower(), [])) == 1 else note.removesuffix(".md")
+    link, pipe, shown = target.partition("|")
+    escape = "\\" if pipe and link.endswith("\\") else ""
+    _, hash_, heading = link.removesuffix("\\").partition("#")
+    return {
+        **result,
+        "resolved_candidate": note,
+        "suggested_link": f"[[{name}{hash_}{heading}{escape}|{shown if pipe else clean}]]",
+    }
 
 
 def _iter_wikilink_matches(text: str) -> list[dict]:
@@ -284,13 +430,12 @@ def _required_frontmatter_missing(posts: list[dict], required_fields: list[str])
 
 def _broken_wikilinks(
     posts: list[dict],
-    basename_index: dict[str, list[str]],
-    path_index: dict[str, str],
+    index: LinkIndex,
 ) -> list[dict]:
     findings = []
     for post in posts:
-        for match in _iter_wikilink_matches(post["body"]):
-            classification = _classify_wikilink_target(post["path"], match["target"], basename_index, path_index)
+        for match in _iter_wikilink_matches(post["link_text"]):
+            classification = _classify_wikilink_target(post["path"], match["target"], index)
             if not classification["status"].startswith("ok_"):
                 findings.append(
                     {
@@ -309,6 +454,7 @@ def _broken_wikilink_breakdown(findings: list[dict]) -> dict[str, int]:
         "total": len(findings),
         "repairable": counts.get("repairable_path_mismatch", 0),
         "missing_target": counts.get("missing_target", 0),
+        "alias": counts.get("alias_not_linkable", 0),
         "ambiguous": counts.get("ambiguous_basename", 0) + counts.get("ambiguous_path_mismatch", 0),
     }
 
@@ -344,12 +490,12 @@ def vault_analytics_summary(
 ) -> str:
     """Return a compact analytics summary for vault hygiene."""
     try:
-        posts, basename_index, path_index = _load_posts(path_prefix)
+        posts, index = _load_posts(path_prefix)
         encoding_issues = _scan_encoding_issues(path_prefix, max_results=1000)
         oversized = _oversized_files(path_prefix, max_results=1000)
         frontmatter_missing = _frontmatter_missing(posts)
         required_missing = _required_frontmatter_missing(posts, required_frontmatter or [])
-        broken_wikilinks = _broken_wikilinks(posts, basename_index, path_index)
+        broken_wikilinks = _broken_wikilinks(posts, index)
         broken_wikilink_breakdown = _broken_wikilink_breakdown(broken_wikilinks)
         suspicious_tags = _suspicious_tag_variants(posts)
 
@@ -362,6 +508,7 @@ def vault_analytics_summary(
                 "broken_wikilinks": broken_wikilink_breakdown["total"],
                 "broken_wikilinks_repairable": broken_wikilink_breakdown["repairable"],
                 "broken_wikilinks_missing_target": broken_wikilink_breakdown["missing_target"],
+                "broken_wikilinks_alias": broken_wikilink_breakdown["alias"],
                 "broken_wikilinks_ambiguous": broken_wikilink_breakdown["ambiguous"],
                 "suspicious_tag_variants": len(suspicious_tags),
                 "encoding_issues": len(encoding_issues),
@@ -392,12 +539,12 @@ def vault_analytics_findings(
 ) -> str:
     """Return detailed findings for one analytics category."""
     try:
-        posts, basename_index, path_index = _load_posts(path_prefix)
+        posts, index = _load_posts(path_prefix)
         required_frontmatter = required_frontmatter or []
         category_map = {
             "frontmatter_missing": lambda: _frontmatter_missing(posts),
             "required_frontmatter_missing": lambda: _required_frontmatter_missing(posts, required_frontmatter),
-            "broken_wikilinks": lambda: _broken_wikilinks(posts, basename_index, path_index),
+            "broken_wikilinks": lambda: _broken_wikilinks(posts, index),
             "suspicious_tag_variants": lambda: _suspicious_tag_variants(posts),
             "encoding_issues": lambda: _scan_encoding_issues(path_prefix, max_results=max_results),
             "oversized_files": lambda: _oversized_files(path_prefix, max_results=max_results),

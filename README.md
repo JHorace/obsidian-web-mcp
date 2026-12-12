@@ -190,7 +190,7 @@ Found a vulnerability? Please report it privately rather than opening a public i
 | `vault_daily_note_read` | Read today's daily note; returns an error (does not create it) when missing |
 | `vault_daily_note_append` | Append to today's daily note, creating it from the template when missing |
 | `vault_analytics_summary` | Compact vault-hygiene summary: counts and examples of missing frontmatter, broken wikilinks, near-duplicate tag variants, and non-UTF-8 files |
-| `vault_analytics_findings` | Detailed findings for one analytics category (`frontmatter_missing`, `required_frontmatter_missing`, `broken_wikilinks`, `suspicious_tag_variants`, `encoding_issues`, `oversized_files`) |
+| `vault_analytics_findings` | Detailed findings for one analytics category (`frontmatter_missing`, `required_frontmatter_missing`, `broken_wikilinks`, `suspicious_tag_variants`, `encoding_issues`, `oversized_files`). Links in code and frontmatter are ignored, and `path_prefix` limits which notes are checked, not what they may link to. A link that uses a note's alias (`[[Alias]]`) is reported as `alias_not_linkable` with a `suggested_link`, because Obsidian resolves file names only |
 
 ## Prerequisites
 
